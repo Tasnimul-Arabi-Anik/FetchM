@@ -17,3 +17,20 @@ test_run_output/
 test_run_output_escalated/
 
 .DS_Store
+
+# Local Codex patch/edit staging. Production review artifacts belong under the
+# FetchM WEB standardization/review tree, not in this repository root.
+/*.patch
+/fetchm_*_edit/
+/host_review_*_codex/
+/scratch/
+/tmp/
+/codex_work/
+
+# One-off host-review inputs and scripts already imported into FetchM WEB.
+/codex_remaining_host_cluster_instructions.md
+/host_manual_review_suggestions.csv
+/host_rules_AI_approved_ready_to_import.csv
+/remaining_host_*.csv
+/process_remaining_host_*.py
+/source_sample_environment_qa_tool.py
