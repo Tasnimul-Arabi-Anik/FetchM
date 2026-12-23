@@ -23,6 +23,7 @@ import xmltodict
 
 from fetchm.reporting import build_report_context, render_docx_report, render_markdown_report, format_duration
 from fetchm.sequence import add_sequence_arguments, run_sequence_downloads
+from fetchm.quality import DEFAULT_BIAS_MIN_ASSEMBLIES, generate_quality_analytics
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -1943,6 +1944,15 @@ def build_metadata_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
             "Only rows with unresolved metadata fetch status will be retried."
         ),
     )
+    parser.add_argument(
+        "--bias-min-assemblies",
+        type=int,
+        default=DEFAULT_BIAS_MIN_ASSEMBLIES,
+        help=(
+            "Minimum assemblies before bias warnings are raised (default: %(default)s). "
+            "BioProject dominance figures are reported regardless."
+        ),
+    )
     parser.add_argument("--seq", action="store_true", help="Run the script to download sequences")
     add_sequence_arguments(parser, include_paths=False)
     return parser
@@ -2169,6 +2179,13 @@ def run_metadata_pipeline(args: argparse.Namespace) -> None:
         df4 = add_geo_columns(df4)  # Add the new columns
         clean_data_file = os.path.join(metadata_folder, "ncbi_clean.csv")
         save_clean_data(df4, columns_to_keep + ['Country', 'Continent', 'Subcontinent'], clean_data_file)
+        generate_quality_analytics(
+            df4,
+            metadata_folder,
+            dataset_label=organism_name.replace("_", " "),
+            quality_df=df2,
+            min_assemblies=getattr(args, "bias_min_assemblies", DEFAULT_BIAS_MIN_ASSEMBLIES),
+        )
         harmonization_report_file = os.path.join(metadata_folder, "metadata_harmonization_report.csv")
         generate_harmonization_report(df4, harmonization_report_file)
         fetch_failure_report_file = os.path.join(metadata_folder, "metadata_fetch_failures.csv")
