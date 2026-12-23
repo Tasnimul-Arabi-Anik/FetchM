@@ -24,6 +24,7 @@ import xmltodict
 from fetchm.reporting import build_report_context, render_docx_report, render_markdown_report, format_duration
 from fetchm.sequence import add_sequence_arguments, run_sequence_downloads
 from fetchm.quality import DEFAULT_BIAS_MIN_ASSEMBLIES, generate_quality_analytics
+from fetchm.provenance import record_run
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -1980,6 +1981,15 @@ def run_metadata_pipeline(args: argparse.Namespace) -> None:
         primary_api_key = api_keys[0] if api_keys else None
         effective_sleep = get_effective_sleep(args.sleep, primary_api_key)
         effective_workers = get_effective_workers(args.workers, primary_api_key)
+        provenance_base = {
+            "input_path": args.input,
+            "args": args,
+            "api_key_count": len(api_keys),
+            "email_supplied": bool(getattr(args, "email", None)),
+            "effective_sleep": effective_sleep,
+            "effective_workers": effective_workers,
+            "ncbi_endpoints": [NCBI_URL, NCBI_ESEARCH_URL, NCBI_ESUMMARY_URL],
+        }
         if api_keys:
             logging.info(
                 "Using %s NCBI API key(s) with request delay %.2fs and %s workers. Keys are not logged.",
@@ -2273,6 +2283,19 @@ def run_metadata_pipeline(args: argparse.Namespace) -> None:
             )
             render_markdown_report(report_context, os.path.join(metadata_folder, "fetchm_report.md"))
             render_docx_report(report_context, os.path.join(metadata_folder, "fetchm_report.docx"))
+            record_run(
+                organism_folder=organism_folder,
+                metadata_folder=metadata_folder,
+                organism_name=organism_name,
+                mode="metadata",
+                total_input_rows=total_input_rows,
+                processed_rows=len(df),
+                unique_assemblies=df4["Assembly Accession"].nunique(),
+                runtime_seconds=runtime_seconds,
+                filter_summary=filter_summary,
+                fetch_status_df=df,
+                **provenance_base,
+            )
             logging.info(
                 "fetchm metadata completed successfully in %s for %s NCBI input rows (%s rows processed after filtering).",
                 format_duration(runtime_seconds),
@@ -2304,6 +2327,19 @@ def run_metadata_pipeline(args: argparse.Namespace) -> None:
         )
         render_markdown_report(report_context, os.path.join(metadata_folder, "fetchm_report.md"))
         render_docx_report(report_context, os.path.join(metadata_folder, "fetchm_report.docx"))
+        record_run(
+            organism_folder=organism_folder,
+            metadata_folder=metadata_folder,
+            organism_name=organism_name,
+            mode="run",
+            total_input_rows=total_input_rows,
+            processed_rows=len(df),
+            unique_assemblies=df4["Assembly Accession"].nunique(),
+            runtime_seconds=runtime_seconds,
+            filter_summary=filter_summary,
+            fetch_status_df=df,
+            **provenance_base,
+        )
         logging.info(
             "fetchm run completed successfully in %s for %s NCBI input rows (%s rows processed after filtering).",
             format_duration(runtime_seconds),
