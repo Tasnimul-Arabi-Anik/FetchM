@@ -1,23 +1,25 @@
-import pandas as pd
-import requests
-import xmltodict
-import time
-import matplotlib.pyplot as plt
-import os
-import seaborn as sns
-import scipy.stats as stats
-import argparse
-import re
-import sqlite3
-import threading
-import http.client
-import ssl
-from tqdm import tqdm
 import logging
-from typing import Tuple, Dict, List, Optional, Any
+import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import http.client
+import os
 import plotly.express as px
 import plotly.io as pio
+import matplotlib.pyplot as plt
+import pandas as pd
+import random
+import re
+import requests
+import scipy.stats as stats
+import seaborn as sns
+import sqlite3
+import ssl
+import threading
+import time
+from itertools import cycle
+from tqdm import tqdm
+from typing import Tuple, Dict, List, Optional, Any
+import xmltodict
 
 from fetchm.reporting import build_report_context, render_docx_report, render_markdown_report, format_duration
 from fetchm.sequence import add_sequence_arguments, run_sequence_downloads
@@ -45,6 +47,8 @@ METADATA_CACHE_FORMAT_VERSION = 4
 DEFAULT_RATE_PENALTY_MULTIPLIER = 1.5
 DEFAULT_RATE_RECOVERY_FACTOR = 0.95
 MAX_RATE_INTERVAL_MULTIPLIER = 6.0
+DEFAULT_RATE_RETRY_AFTER_FALLBACK = 5.0
+DEFAULT_RETRY_JITTER_MAX_FRACTION = 0.3
 MISSING_VALUE_TOKENS = {
     "",
     "unknown",
@@ -77,11 +81,21 @@ MISSING_VALUE_TOKENS = {
     "no host specified",
     "not specified",
     "not provided",
+    "not determined",
+    "undetermined",
     "missing data",
     "missing value",
     "unavailable",
+    "restricted access",
+    "-",
+    "--",
 }
 DATE_YEAR_PATTERN = re.compile(r"(19|20)\d{2}")
+SLASH_TWO_DIGIT_YEAR_PATTERN = re.compile(r"(?:^|\D)\d{1,2}[/-]\d{1,2}[/-](\d{2})(?:\D|$)")
+MONTH_TWO_DIGIT_YEAR_PATTERN = re.compile(
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[-\s/]+(\d{2})\b",
+    re.IGNORECASE,
+)
 STATUS_ABSENT = "absent"
 STATUS_UNKNOWN = "unknown"
 FETCH_STATUS_OK = "ok"
@@ -120,9 +134,26 @@ COLLECTION_DATE_ATTRIBUTE_KEYS = {
     "collection_date",
     "collection-date",
     "collection date",
+    "collection_timestamp",
+    "collection timestamp",
+    "colection_date",
+    "colection date",
+    "collection_date_remark",
+    "collection date remark",
     "sample_collection_date",
     "date_of_collection",
+    "sampling_event_date_time_start",
+    "sampling event date time start",
+    "date_host_collection",
+    "date host collection",
     "isolation_date",
+    "isolation date",
+    "harvest_date",
+    "harvest date",
+    "specimen_collection_date",
+    "specimen collection date",
+    "dna_isolation_date",
+    "dna isolation date",
 }
 GEO_LOCATION_ATTRIBUTE_KEYS = {
     "geo_loc_name",
@@ -177,19 +208,28 @@ class RequestRateLimiter:
         if wait_time > 0:
             time.sleep(wait_time)
 
-    def penalize(self, *, reason: str) -> None:
+    def penalize(self, *, reason: str, retry_after_seconds: Optional[float] = None) -> None:
         with self.lock:
             previous_interval = self.interval_seconds
             self.interval_seconds = min(
                 self.max_interval_seconds,
                 max(self.base_interval_seconds, self.interval_seconds * DEFAULT_RATE_PENALTY_MULTIPLIER),
             )
+            if retry_after_seconds is not None:
+                cooldown_seconds = max(self.interval_seconds, retry_after_seconds)
+                self.next_allowed_time = max(self.next_allowed_time, time.monotonic() + cooldown_seconds)
             self.success_streak = 0
             if self.interval_seconds > previous_interval:
                 logging.warning(
                     "Adaptive rate limit increased request interval from %.2fs to %.2fs after %s.",
                     previous_interval,
                     self.interval_seconds,
+                    reason,
+                )
+            elif retry_after_seconds is not None:
+                logging.warning(
+                    "Adaptive rate limit applied a shared cooldown of %.2fs after %s.",
+                    max(self.interval_seconds, retry_after_seconds),
                     reason,
                 )
 
@@ -212,6 +252,29 @@ class RequestRateLimiter:
                     previous_interval,
                     self.interval_seconds,
                 )
+
+
+def apply_retry_jitter(backoff_seconds: float) -> float:
+    """Spread retries of concurrent workers apart.
+
+    Jitter is only ever added, never subtracted, so a wait derived from a
+    server-supplied Retry-After header is still honoured in full.
+    """
+    if backoff_seconds <= 0:
+        return backoff_seconds
+    return backoff_seconds * (1.0 + random.uniform(0.0, DEFAULT_RETRY_JITTER_MAX_FRACTION))
+
+
+def parse_retry_after_seconds(response: Optional[requests.Response]) -> Optional[float]:
+    if response is None:
+        return None
+    raw_value = response.headers.get("Retry-After")
+    if not raw_value:
+        return None
+    try:
+        return max(0.0, float(raw_value))
+    except (TypeError, ValueError):
+        return None
 
 
 class MetadataPersistentCache:
@@ -456,6 +519,26 @@ def get_effective_workers(workers: Optional[int], api_key: Optional[str]) -> int
     if workers is not None:
         return max(1, workers)
     return DEFAULT_WORKERS_WITH_API_KEY if api_key else DEFAULT_WORKERS_NO_API_KEY
+
+
+def resolve_ncbi_api_keys(primary_api_key: Optional[str] = None) -> List[str]:
+    keys: List[str] = []
+    seen: set[str] = set()
+    raw_candidates = [
+        primary_api_key or "",
+        os.getenv("NCBI_API_KEY", ""),
+        os.getenv("NCBI_API_KEY_SECONDARY", ""),
+        os.getenv("NCBI_API_KEYS", ""),
+        os.getenv("FETCHM_WEBAPP_NCBI_API_KEYS", ""),
+    ]
+    for raw_value in raw_candidates:
+        for part in str(raw_value or "").replace("\n", ",").split(","):
+            key = part.strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+    return keys
 
 
 def build_ncbi_params(api_key: Optional[str], email: Optional[str], **kwargs: Any) -> Dict[str, Any]:
@@ -797,9 +880,17 @@ def fetch_metadata(
         except requests.exceptions.HTTPError as e:
             status_code = e.response.status_code if e.response is not None else None
             if status_code in {429, 500, 502, 503, 504} and attempt < DEFAULT_FETCH_RETRIES:
+                retry_after_seconds = parse_retry_after_seconds(e.response)
                 backoff_seconds = DEFAULT_RETRY_BACKOFF * attempt
+                if status_code == 429:
+                    if retry_after_seconds is None:
+                        retry_after_seconds = DEFAULT_RATE_RETRY_AFTER_FALLBACK * attempt
+                    backoff_seconds = max(backoff_seconds, retry_after_seconds)
                 if rate_limiter is not None and status_code == 429:
-                    rate_limiter.penalize(reason=f"http_{status_code}")
+                    rate_limiter.penalize(
+                        reason=f"http_{status_code}",
+                        retry_after_seconds=retry_after_seconds,
+                    )
                 logging.warning(
                     "Transient HTTP error fetching BioSample %s on attempt %s/%s: %s. Retrying in %.1fs.",
                     biosample_id,
@@ -808,7 +899,7 @@ def fetch_metadata(
                     e,
                     backoff_seconds,
                 )
-                time.sleep(backoff_seconds)
+                time.sleep(apply_retry_jitter(backoff_seconds))
                 continue
             logging.error(f"Network error fetching BioSample {biosample_id}: {e}")
             break
@@ -832,7 +923,7 @@ def fetch_metadata(
                         e,
                         backoff_seconds,
                     )
-                    time.sleep(backoff_seconds)
+                    time.sleep(apply_retry_jitter(backoff_seconds))
                     continue
             error_reason = "ssl_eof_retry_exhausted" if (
                 isinstance(e, requests.exceptions.SSLError)
@@ -864,7 +955,12 @@ def fetch_all_metadata(
     request_interval: float,
     workers: int,
 ) -> Tuple[Dict[str, Tuple], Dict[str, Dict[str, Any]]]:
-    rate_limiter = RequestRateLimiter(request_interval)
+    resolved_api_keys = resolve_ncbi_api_keys(api_key)
+    assigned_api_keys = resolved_api_keys or [None]
+    rate_limiters = {
+        current_key: RequestRateLimiter(request_interval)
+        for current_key in assigned_api_keys
+    }
     unique_ids = []
     seen = set()
     for biosample_id in biosample_ids:
@@ -877,17 +973,18 @@ def fetch_all_metadata(
 
     results: Dict[str, Tuple] = {}
     fetch_status: Dict[str, Dict[str, Any]] = {}
+    api_key_cycle = cycle(assigned_api_keys)
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
             executor.submit(
                 fetch_metadata,
                 biosample_id,
-                api_key=api_key,
+                api_key=assigned_key,
                 email=email,
                 persistent_cache=persistent_cache,
-                rate_limiter=rate_limiter,
+                rate_limiter=rate_limiters[assigned_key],
             ): biosample_id
-            for biosample_id in unique_ids
+            for biosample_id, assigned_key in ((biosample_id, next(api_key_cycle)) for biosample_id in unique_ids)
         }
         for future in tqdm(as_completed(future_map), total=len(future_map), desc="Fetching metadata"):
             biosample_id = future_map[future]
@@ -942,7 +1039,14 @@ def standardize_date(date: str) -> str:
 
     match = DATE_YEAR_PATTERN.search(cleaned)
     if not match:
-        return STATUS_UNKNOWN
+        match = SLASH_TWO_DIGIT_YEAR_PATTERN.search(cleaned) or MONTH_TWO_DIGIT_YEAR_PATTERN.search(cleaned)
+        if not match:
+            return STATUS_UNKNOWN
+        current_year = pd.Timestamp.utcnow().year
+        current_two_digit_year = current_year % 100
+        two_digit_year = int(match.group(1))
+        year = 2000 + two_digit_year if two_digit_year <= current_two_digit_year else 1900 + two_digit_year
+        return str(year) if 1900 <= year <= current_year else STATUS_UNKNOWN
 
     year = int(match.group(0))
     current_year = pd.Timestamp.utcnow().year
@@ -1609,6 +1713,8 @@ COUNTRY_MAPPING = {
 }
 
 ALIASES = {
+    "Banglade": "Bangladesh",
+    "Czechia": "Czech Republic",
     "USA": "United States",
     "USSR": "Northern Asia",
     "Korea": "North Korea",
@@ -1616,13 +1722,104 @@ ALIASES = {
     "U.K.": "United Kingdom",
     "U.S.": "United States",
     "U.S.A.": "United States",
+    "United States of America": "United States",
     "Viet Nam": "Vietnam",
     "DRC": "Democratic Republic of the Congo",
     "Republic Of The Congo": "Republic of the Congo",
     "Taiwan, Province Of China": "Taiwan",
     "Hong Kong SAR": "Hong Kong",
+    "United Kingdom Of Great Britain And Northern Ireland": "United Kingdom",
+    "United Kingdom (England, Wales & N. Ireland)": "United Kingdom",
+    "Cote D'Ivoire": "Ivory Coast",
+    "Côte D'Ivoire": "Ivory Coast",
+    "Cape Verde": "Cabo Verde",
+    "Italia": "Italy",
+    "Swaziland": "Eswatini",
+    "Macedonia": "North Macedonia",
+    "State Of Palestine": "Palestine",
+    "Gaza Strip": "Palestine",
+    "West Bank": "Palestine",
+
+    # Common territories in BioSample geo_loc_name values.
+    "Guadeloupe": "Guadeloupe",
+    "Greenland": "Greenland",
+    "Reunion": "Reunion",
+    "Réunion": "Reunion",
+    "Puerto Rico": "Puerto Rico",
+    "New Caledonia": "New Caledonia",
+    "Jersey": "Jersey",
+    "Kosovo": "Kosovo",
+    "Svalbard": "Svalbard",
+    "French Guiana": "French Guiana",
+    "Martinique": "Martinique",
+    "Christmas Island": "Christmas Island",
+    "French Polynesia": "French Polynesia",
+    "Cayman Islands": "Cayman Islands",
+    "Faroe Islands": "Faroe Islands",
+    "Yugoslavia": "Yugoslavia",
+    "Virgin Islands": "Virgin Islands",
+    "Palmyra Atoll": "Palmyra Atoll",
+    "Montserrat": "Montserrat",
+    "American Samoa": "American Samoa",
+    "Curacao": "Curacao",
+    "Curaçao": "Curacao",
+    "Northern Mariana Islands": "Northern Mariana Islands",
+    "Sint Maarten": "Sint Maarten",
+    "South Georgia And The South Sandwich Islands": "South Georgia and the South Sandwich Islands",
+    "South Georgia and the South Sandwich Islands": "South Georgia and the South Sandwich Islands",
+    "Perú": "Peru",
+    "Us": "United States",
+    "Bermuda": "Bermuda",
+    "Micronesia, Federated States Of": "Micronesia",
+    "Macau": "Macau",
+    "Macao": "Macau",
+    "East Timor": "Timor-Leste",
+    "Burma": "Myanmar",
+    "Zaire": "Democratic Republic of the Congo",
+    "Belgian Congo": "Democratic Republic of the Congo",
 
 }
+
+COUNTRY_MAPPING.update({
+    "Antarctica": {"Continent": "Antarctica", "Subcontinent": "Antarctica"},
+    "Guadeloupe": {"Continent": "North America", "Subcontinent": "Caribbean"},
+    "Greenland": {"Continent": "North America", "Subcontinent": "Northern America"},
+    "Reunion": {"Continent": "Africa", "Subcontinent": "Eastern Africa"},
+    "Puerto Rico": {"Continent": "North America", "Subcontinent": "Caribbean"},
+    "New Caledonia": {"Continent": "Oceania", "Subcontinent": "Melanesia"},
+    "Jersey": {"Continent": "Europe", "Subcontinent": "Northern Europe"},
+    "Kosovo": {"Continent": "Europe", "Subcontinent": "Southern Europe"},
+    "Svalbard": {"Continent": "Europe", "Subcontinent": "Northern Europe"},
+    "French Guiana": {"Continent": "South America", "Subcontinent": "South America"},
+    "Martinique": {"Continent": "North America", "Subcontinent": "Caribbean"},
+    "Christmas Island": {"Continent": "Oceania", "Subcontinent": "Australia and New Zealand"},
+    "French Polynesia": {"Continent": "Oceania", "Subcontinent": "Polynesia"},
+    "Cayman Islands": {"Continent": "North America", "Subcontinent": "Caribbean"},
+    "Faroe Islands": {"Continent": "Europe", "Subcontinent": "Northern Europe"},
+    "Pacific Ocean": {"Continent": "Marine", "Subcontinent": "Ocean"},
+    "Atlantic Ocean": {"Continent": "Marine", "Subcontinent": "Ocean"},
+    "Indian Ocean": {"Continent": "Marine", "Subcontinent": "Ocean"},
+    "Arctic Ocean": {"Continent": "Marine", "Subcontinent": "Ocean"},
+    "Southern Ocean": {"Continent": "Marine", "Subcontinent": "Ocean"},
+    "Mediterranean Sea": {"Continent": "Marine", "Subcontinent": "Sea"},
+    "Baltic Sea": {"Continent": "Marine", "Subcontinent": "Sea"},
+    "North Sea": {"Continent": "Marine", "Subcontinent": "Sea"},
+    "Tasman Sea": {"Continent": "Marine", "Subcontinent": "Sea"},
+    "Line Islands": {"Continent": "Oceania", "Subcontinent": "Polynesia"},
+    "Yugoslavia": {"Continent": "Europe", "Subcontinent": "Southern Europe"},
+    "Virgin Islands": {"Continent": "North America", "Subcontinent": "Caribbean"},
+    "Palmyra Atoll": {"Continent": "Oceania", "Subcontinent": "Polynesia"},
+    "Montserrat": {"Continent": "North America", "Subcontinent": "Caribbean"},
+    "American Samoa": {"Continent": "Oceania", "Subcontinent": "Polynesia"},
+    "Curacao": {"Continent": "North America", "Subcontinent": "Caribbean"},
+    "Northern Mariana Islands": {"Continent": "Oceania", "Subcontinent": "Micronesia"},
+    "Sint Maarten": {"Continent": "North America", "Subcontinent": "Caribbean"},
+    "South Georgia and the South Sandwich Islands": {"Continent": "South America", "Subcontinent": "South America"},
+    "Bermuda": {"Continent": "North America", "Subcontinent": "Northern America"},
+    "Macau": {"Continent": "Asia", "Subcontinent": "Eastern Asia"},
+    "Timor-Leste": {"Continent": "Asia", "Subcontinent": "South-eastern Asia"},
+    "Myanmar": {"Continent": "Asia", "Subcontinent": "South-eastern Asia"},
+})
 
 def normalize_country_name(country):
     """Normalize country names using aliases and lowercase matching"""
@@ -1634,12 +1831,25 @@ def normalize_country_name(country):
     if country.lower() in MISSING_VALUE_TOKENS:
         return None
     
-    # Check aliases first
+    # Check aliases first, including case-insensitive BioSample variants.
     if country in ALIASES:
         return ALIASES[country]
+    country_lower = country.lower()
+    for alias, canonical in ALIASES.items():
+        if alias.lower() == country_lower:
+            return canonical
+    if country_lower.startswith("united kingdom "):
+        return "United Kingdom"
+    if country_lower.endswith(" usa") or country_lower.endswith(", usa") or country_lower == "us":
+        return "United States"
+    if "," in country:
+        leading = country.split(",", 1)[0].strip()
+        if leading and leading.lower() != country_lower:
+            normalized_leading = normalize_country_name(leading)
+            if normalized_leading in COUNTRY_MAPPING:
+                return normalized_leading
     
     # Try case-insensitive matching with COUNTRY_MAPPING
-    country_lower = country.lower()
     for mapped_country in COUNTRY_MAPPING:
         if mapped_country.lower() == country_lower:
             return mapped_country
@@ -1653,27 +1863,35 @@ def extract_country(geo_location):
         return None
     # Handle cases like "USA: New York" or "United States: California"
     raw_country = geo_location.split(":")[0].strip()
-    return normalize_country_name(raw_country)
+    country = normalize_country_name(raw_country)
+    return country if country in COUNTRY_MAPPING else None
 
 def add_geo_columns(df):
     """Add Continent and Subcontinent columns based on Geographic Location"""
     df = df.copy()
-    # Extract and normalize country names
-    df['Country'] = df['Geographic Location'].apply(extract_country)
+    if "Geographic Location" not in df.columns:
+        df["Geographic Location"] = STATUS_ABSENT
+
+    def derive_country(row):
+        existing = row.get("Country")
+        if not pd.isna(existing) and str(existing).strip().lower() not in MISSING_VALUE_TOKENS:
+            country = normalize_country_name(str(existing).split(":", 1)[0].strip())
+            if country in COUNTRY_MAPPING:
+                return country
+        return extract_country(row.get("Geographic Location"))
+
+    df['Country'] = df.apply(derive_country, axis=1)
     
     # Add continent and subcontinent with case-insensitive matching
     def map_geo_region(row, key):
-        if row["Geographic Location"] == STATUS_ABSENT:
+        if pd.isna(row["Country"]) and row["Geographic Location"] == STATUS_ABSENT:
             return STATUS_ABSENT
-        if row["Geographic Location"] == STATUS_UNKNOWN:
+        if pd.isna(row["Country"]) and row["Geographic Location"] == STATUS_UNKNOWN:
             return STATUS_UNKNOWN
         return COUNTRY_MAPPING.get(row["Country"], {}).get(key, STATUS_UNKNOWN)
 
     df['Continent'] = df.apply(lambda row: map_geo_region(row, 'Continent'), axis=1)
     df['Subcontinent'] = df.apply(lambda row: map_geo_region(row, 'Subcontinent'), axis=1)
-    
-    # Drop temporary Country column
-    df = df.drop(columns=['Country'], errors='ignore')
     return df
 
 def build_metadata_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
@@ -1736,12 +1954,14 @@ def run_metadata_pipeline(args: argparse.Namespace) -> None:
     persistent_cache: Optional[MetadataPersistentCache] = None
     start_time = time.monotonic()
     try:
-        api_key = args.api_key or os.getenv("NCBI_API_KEY")
-        effective_sleep = get_effective_sleep(args.sleep, api_key)
-        effective_workers = get_effective_workers(args.workers, api_key)
-        if api_key:
+        api_keys = resolve_ncbi_api_keys(args.api_key)
+        primary_api_key = api_keys[0] if api_keys else None
+        effective_sleep = get_effective_sleep(args.sleep, primary_api_key)
+        effective_workers = get_effective_workers(args.workers, primary_api_key)
+        if api_keys:
             logging.info(
-                "Using NCBI API key with request delay %.2fs and %s workers. The key itself is not logged.",
+                "Using %s NCBI API key(s) with request delay %.2fs and %s workers. Keys are not logged.",
+                len(api_keys),
                 effective_sleep,
                 effective_workers,
             )
@@ -1802,7 +2022,7 @@ def run_metadata_pipeline(args: argparse.Namespace) -> None:
 
         biosample_results, fetch_status = fetch_all_metadata(
             biosample_ids_to_fetch,
-            api_key=api_key,
+            api_key=primary_api_key,
             email=args.email,
             persistent_cache=persistent_cache,
             request_interval=effective_sleep,
@@ -1948,7 +2168,7 @@ def run_metadata_pipeline(args: argparse.Namespace) -> None:
         df4 = df2[columns_to_keep].copy()
         df4 = add_geo_columns(df4)  # Add the new columns
         clean_data_file = os.path.join(metadata_folder, "ncbi_clean.csv")
-        save_clean_data(df4, columns_to_keep + ['Continent', 'Subcontinent'], clean_data_file)
+        save_clean_data(df4, columns_to_keep + ['Country', 'Continent', 'Subcontinent'], clean_data_file)
         harmonization_report_file = os.path.join(metadata_folder, "metadata_harmonization_report.csv")
         generate_harmonization_report(df4, harmonization_report_file)
         fetch_failure_report_file = os.path.join(metadata_folder, "metadata_fetch_failures.csv")
@@ -1992,7 +2212,7 @@ def run_metadata_pipeline(args: argparse.Namespace) -> None:
         filters = {
             "ANI filtering": "disabled" if "all" in args.ani else ", ".join(args.ani),
             "CheckM threshold": "disabled" if args.checkm is None else str(args.checkm),
-            "NCBI API key used": "yes" if api_key else "no",
+            "NCBI API key used": "yes" if api_keys else "no",
             "NCBI request delay": f"{effective_sleep:.2f} seconds",
             "Metadata workers": str(effective_workers),
             "Sequence download requested": "yes" if args.seq else "no",
