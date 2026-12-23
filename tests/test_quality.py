@@ -130,6 +130,29 @@ def test_missing_columns_do_not_raise():
     assert result["metadata_readiness"]["readiness_tier"] == "not-ready"
 
 
+def test_unmapped_geography_is_reported():
+    """Values that do not resolve to a known country must not vanish silently."""
+    records = (
+        [{"Geographic Location": "Western Sahara", "Country": None}] * 7
+        + [{"Geographic Location": "Narnia: nowhere", "Country": None}] * 3
+        + [{"Geographic Location": "Bangladesh: Dhaka", "Country": "Bangladesh"}] * 50
+    )
+    with tempfile.TemporaryDirectory() as out_dir:
+        result = generate_quality_analytics(pd.DataFrame(records), out_dir, dataset_label="Geo")
+        assert os.path.exists(os.path.join(out_dir, "unmapped_geography.csv"))
+    rows = {row["raw_geographic_location"]: row["assemblies"] for row in result["unmapped_geography"]}
+    assert rows == {"Western Sahara": 7, "Narnia: nowhere": 3}
+    # Most frequent first.
+    assert result["unmapped_geography"][0]["raw_geographic_location"] == "Western Sahara"
+
+
+def test_unmapped_geography_empty_when_all_resolve():
+    records = [{"Geographic Location": "Bangladesh: Dhaka", "Country": "Bangladesh"}] * 60
+    with tempfile.TemporaryDirectory() as out_dir:
+        result = generate_quality_analytics(pd.DataFrame(records), out_dir, dataset_label="Geo")
+    assert result["unmapped_geography"] == []
+
+
 def test_empty_frame_returns_empty_summary():
     with tempfile.TemporaryDirectory() as out_dir:
         assert generate_quality_analytics(pd.DataFrame(), out_dir) == {}

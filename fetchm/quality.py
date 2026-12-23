@@ -16,6 +16,8 @@ Four artefacts are written next to the other metadata outputs:
     thresholds that produced it.
 ``metadata_quality.csv``
     Weighted completeness score and letter grade.
+``unmapped_geography.csv``
+    Raw geographic values that did not resolve to a known country.
 
 One web app measure is deliberately absent. Its per-field confidence summary is
 derived from standardization confidence columns, which the standalone tool does
@@ -133,10 +135,17 @@ def _first_present_column(df: pd.DataFrame, candidates: Sequence[str]) -> Option
     return None
 
 
-def _usable_count(df: pd.DataFrame, column: Optional[str], tokens: set) -> int:
+def _present_mask(df: pd.DataFrame, column: Optional[str], tokens: set) -> pd.Series:
+    """Vectorised equivalent of value_present() across a column."""
     if not column or column not in df.columns:
-        return 0
-    return int(sum(1 for value in df[column] if value_present(value, tokens)))
+        return pd.Series(False, index=df.index)
+    series = df[column]
+    text = series.astype(str).str.strip()
+    return series.notna() & (text != "") & ~text.str.lower().isin(tokens)
+
+
+def _usable_count(df: pd.DataFrame, column: Optional[str], tokens: set) -> int:
+    return int(_present_mask(df, column, tokens).sum())
 
 
 def _counter_for(df: pd.DataFrame, column: Optional[str], tokens: set) -> Counter:
@@ -247,6 +256,35 @@ def build_bias_warnings(
     return warnings
 
 
+def build_unmapped_geography(df: pd.DataFrame, tokens: set) -> List[Dict[str, Any]]:
+    """Raw geographic values that did not resolve to a known country.
+
+    extract_country() returns None for any value absent from COUNTRY_MAPPING,
+    which keeps the Country column clean but would otherwise discard real
+    places silently. Listing them here means nothing is lost without a trace.
+    """
+    if "Geographic Location" not in df.columns:
+        return []
+    total = len(df)
+    geo_present = _present_mask(df, "Geographic Location", tokens)
+    if "Country" in df.columns:
+        country_present = _present_mask(df, "Country", tokens)
+    else:
+        country_present = pd.Series(False, index=df.index)
+    unresolved = df.loc[geo_present & ~country_present, "Geographic Location"]
+    counter = Counter(str(value).strip() for value in unresolved)
+    return [
+        {
+            "raw_geographic_location": value,
+            "assemblies": count,
+            "percent_of_dataset": percent(count, total),
+            "denominator": total,
+            "denominator_note": denominator_note(total, "assemblies in this dataset"),
+        }
+        for value, count in counter.most_common()
+    ]
+
+
 def build_quality_and_readiness(
     df: pd.DataFrame,
     dataset_label: str,
@@ -262,12 +300,9 @@ def build_quality_and_readiness(
 
     host_column = _first_present_column(df, ("Host",))
     source_column = _first_present_column(df, ("Isolation Source",))
-    host_or_source = 0
-    for _, row in df.iterrows():
-        if value_present(row.get(host_column) if host_column else None, tokens) or value_present(
-            row.get(source_column) if source_column else None, tokens
-        ):
-            host_or_source += 1
+    host_or_source = int(
+        (_present_mask(df, host_column, tokens) | _present_mask(df, source_column, tokens)).sum()
+    )
     host_or_source_percent = percent(host_or_source, total)
 
     # Assembly quality availability: CheckM completeness or an ANI check verdict.
@@ -276,11 +311,12 @@ def build_quality_and_readiness(
     if len(source_frame):
         checkm_column = _first_present_column(source_frame, ("CheckM completeness",))
         ani_column = _first_present_column(source_frame, ("ANI Check status",))
-        for _, row in source_frame.iterrows():
-            if value_present(row.get(checkm_column) if checkm_column else None, tokens) or value_present(
-                row.get(ani_column) if ani_column else None, tokens
-            ):
-                quality_available += 1
+        quality_available = int(
+            (
+                _present_mask(source_frame, checkm_column, tokens)
+                | _present_mask(source_frame, ani_column, tokens)
+            ).sum()
+        )
     quality_percent = percent(quality_available, len(source_frame) or total)
 
     components = {
@@ -358,7 +394,22 @@ def generate_quality_analytics(
     write_csv(readiness_path, [readiness_row], list(readiness_row.keys()))
     write_csv(quality_path, [quality_row], list(quality_row.keys()))
 
+    unmapped = build_unmapped_geography(df, tokens)
+    unmapped_path = os.path.join(output_dir, "unmapped_geography.csv")
+    write_csv(
+        unmapped_path,
+        unmapped,
+        ["raw_geographic_location", "assemblies", "percent_of_dataset", "denominator", "denominator_note"],
+    )
+
     logging.info("BioProject dominance saved to %s", dominance_path)
+    if unmapped:
+        logging.warning(
+            "%s geographic value(s) did not resolve to a known country, covering %s assemblies. See %s",
+            len(unmapped),
+            sum(int(row["assemblies"]) for row in unmapped),
+            unmapped_path,
+        )
     logging.info(
         "Bias warnings saved to %s (%s warning(s))",
         warnings_path,
@@ -383,4 +434,5 @@ def generate_quality_analytics(
         "bias_warnings": warnings,
         "metadata_readiness": readiness_row,
         "metadata_quality": quality_row,
+        "unmapped_geography": unmapped,
     }
